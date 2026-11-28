@@ -4128,7 +4128,9 @@ class BalanceApp(tk.Tk):
         narrow them to a date or period, then produce either a STOCK working
         (one or several stocks across every account) or a BANK working (one
         account, to send to that bank) as a two-sheet workbook - saved, or
-        e-mailed through Outlook. See trading_reports_processor.py."""
+        e-mailed through Outlook. Laid out as three tabs, like the other
+        modules: 1. Upload Reports, 2. Working & Date Filter, 3. Save or
+        Send. See trading_reports_processor.py."""
         header = ttk.Frame(parent)
         header.pack(fill="x", padx=20, pady=(20, 6))
         ttk.Label(header, text="Trading Reports", font=("Segoe UI Semibold", 18, "bold"),
@@ -4142,13 +4144,23 @@ class BalanceApp(tk.Tk):
         subtitle.pack(anchor="w", fill="x", pady=(2, 10))
         header.bind("<Configure>", lambda e: subtitle.configure(wraplength=max(200, e.width - 4)))
 
-        holder = ttk.Frame(parent)
-        holder.pack(fill="both", expand=True, padx=10, pady=(0, 10))
-        body = self._make_upr_scrollable_body(holder)
-        PAD_X = 16
+        notebook = ttk.Notebook(parent)
+        notebook.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        tab_reports, tab_working, tab_send = ttk.Frame(notebook), ttk.Frame(notebook), ttk.Frame(notebook)
+        notebook.add(tab_reports, text="1. Upload Reports")
+        notebook.add(tab_working, text="2. Working & Date Filter")
+        notebook.add(tab_send, text="3. Save or Send")
+        self.tr_notebook = notebook
+        self._build_tr_tab_reports(tab_reports)
+        self._build_tr_tab_working(tab_working)
+        self._build_tr_tab_send(tab_send)
 
+    # ---- Tab 1: upload ----
+    def _build_tr_tab_reports(self, tab):
+        body = self._make_upr_scrollable_body(tab)
+        PAD_X = 16
         # ---- 1. Reports ----
-        s1 = self._loss_section_card(body, "1", "Trading Account Reports", PAD_X)
+        s1 = self._loss_section_card(body, "1", "Trading Account Reports", PAD_X, expand_bottom=True)
         note = ttk.Label(
             s1, text="Select all the account reports together. Each report is recognised by the account code in its client "
                       "name (UBL Funds 22994, Alfalah Funds 22402, MCB Funds 22403, NBP Funds 22302).",
@@ -4171,9 +4183,17 @@ class BalanceApp(tk.Tk):
             self.tr_files_tree.heading(c, text=text)
             self.tr_files_tree.column(c, width=w, anchor=a)
         self.tr_files_tree.pack(fill="x")
+        self.tr_load_log = scrolledtext.ScrolledText(s1, height=7, font=("Consolas", 9), relief="solid", borderwidth=1)
+        self.tr_load_log.pack(fill="both", expand=True, pady=(10, 0))
 
+        self._finalize_scroll_passthrough(body)
+
+    # ---- Tab 2: working and date filter ----
+    def _build_tr_tab_working(self, tab):
+        body = self._make_upr_scrollable_body(tab)
+        PAD_X = 16
         # ---- 2. Working ----
-        s2 = self._loss_section_card(body, "2", "Choose the Working", PAD_X)
+        s2 = self._loss_section_card(body, "2", "Choose the Working", PAD_X, expand_bottom=True)
         self.tr_mode_var = tk.StringVar(value="stock")
         ttk.Radiobutton(s2, text="Shares bought for one or more stocks across all accounts", variable=self.tr_mode_var,
                         value="stock", command=self._on_tr_mode_change).pack(anchor="w")
@@ -4259,6 +4279,12 @@ class BalanceApp(tk.Tk):
                   font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(8, 0))
         self._on_tr_mode_change()
 
+        self._finalize_scroll_passthrough(body)
+
+    # ---- Tab 3: save or send ----
+    def _build_tr_tab_send(self, tab):
+        body = self._make_upr_scrollable_body(tab)
+        PAD_X = 16
         # ---- 3. Save or send ----
         s3 = self._loss_section_card(body, "3", "Save or Send", PAD_X, expand_bottom=True)
         self.tr_delivery_var = tk.StringVar(value="save")
@@ -4308,6 +4334,10 @@ class BalanceApp(tk.Tk):
         self._finalize_scroll_passthrough(body)
         self._on_tr_delivery_change()
 
+    def _log_tr_load(self, msg):
+        self.tr_load_log.insert("end", str(msg) + "\n")
+        self.tr_load_log.see("end")
+
     def _log_tr(self, msg):
         self.tr_log.insert("end", str(msg) + "\n")
         self.tr_log.see("end")
@@ -4319,7 +4349,7 @@ class BalanceApp(tk.Tk):
         if not paths:
             return
         paths = list(paths)
-        self.tr_log.delete("1.0", "end")
+        self.tr_load_log.delete("1.0", "end")
         self.status_var.set("Trading Reports: reading reports...")
         self.tr_load_progress.start(total=None, text="Reading...")
 
@@ -4343,19 +4373,19 @@ class BalanceApp(tk.Tk):
                 f"Dates as DD-MM-YYYY (e.g. 20-10-2026). Leave both blank for the whole file. "
                 f"The loaded reports cover {d['Trade Date'].min():%d-%b-%Y} to {d['Trade Date'].max():%d-%b-%Y}.")
             self._fill_tr_stock_list()
-            self._log_tr(f"Loaded {len(bundle['data']):,} trade(s) from {len(bundle['files'])} account(s); "
-                         f"{len(self.tr_stocks)} stock(s).")
+            self._log_tr_load(f"Loaded {len(bundle['data']):,} trade(s) from {len(bundle['files'])} account(s); "
+                              f"{len(self.tr_stocks)} stock(s). Next: choose the working on tab 2.")
             for w in bundle["warnings"]:
-                self._log_tr(f"NOTE: {w}")
+                self._log_tr_load(f"NOTE: {w}")
             self._refresh_tr_selection()
             self.status_var.set("Trading Reports: reports loaded. Choose the working below.")
 
         def on_error(exc):
             self.tr_load_progress.finish("Failed - see the message.")
-            self._log_tr(f"ERROR: {exc}")
+            self._log_tr_load(f"ERROR: {exc}")
             messagebox.showerror("Could not load the reports", str(exc))
 
-        perf_utils.run_in_background(self, worker, on_progress=lambda m: self._log_tr(m),
+        perf_utils.run_in_background(self, worker, on_progress=lambda m: self._log_tr_load(m),
                                      on_progress_value=self.tr_load_progress.update,
                                      on_done=on_done, on_error=on_error, busy_widgets=[self.tr_upload_btn])
 
@@ -4497,10 +4527,19 @@ class BalanceApp(tk.Tk):
         subject, body = trp.default_email_text(w, "", separate=req["separate"])
         current_subject, current_body = self.tr_subject_var.get(), self.tr_body_text.get("1.0", "end").rstrip("\n")
         last_subject, last_body = self.tr_auto_text
-        if current_subject in ("", last_subject) and current_body in ("", last_body.rstrip("\n")):
+        # Subject and message are refreshed independently: each is replaced only
+        # while it still holds the last auto-generated text, so a hand edit of one
+        # never blocks the other from following the selection.
+        if current_subject in ("", last_subject):
             self.tr_subject_var.set(subject)
+        if current_body in ("", last_body.rstrip("\n")):
+            # The message box is locked while "Save only" is chosen; a locked Text
+            # silently ignores inserts, so unlock it for the update and put it back.
+            state = str(self.tr_body_text.cget("state"))
+            self.tr_body_text.configure(state="normal")
             self.tr_body_text.delete("1.0", "end")
             self.tr_body_text.insert("1.0", body.rstrip("\n"))
+            self.tr_body_text.configure(state=state)
         self.tr_auto_text = (subject, body)
 
     def _on_tr_delivery_change(self):
