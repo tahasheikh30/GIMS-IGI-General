@@ -157,6 +157,65 @@ GROSS_AMOUNT_ALIASES_BY_TYPE = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Register DISPLAY columns - the extra, human-readable columns carried
+# through from each source register so the generated UPR workbook can
+# embed the register rows themselves (the real manual working file does:
+# one "Premium Register <year>" sheet per register, with a "Period"
+# bucket column that Table 1's SUMIFS formulas read). These are ONLY
+# used after the header row has been found and the canonical columns
+# (Department / Comm Date / Gross Premium / Doc Ref) have been mapped
+# above - they never take part in header-row scoring, so adding or
+# changing an entry here can't change which row is detected as the
+# header or which sheets qualify. A display column that a given file
+# simply doesn't have is left blank, never an error.
+#   key = the header the generated register sheet shows,
+#   value = normalized (see _normalize_header) source-header aliases.
+# ---------------------------------------------------------------------------
+REGISTER_DISPLAY_ALIASES = {
+    "Base doc#": ["base doc#", "base doc #", "base doc", "base document #", "base document no"],
+    "Client /Participant": ["client /participant", "client/participant", "client / participant", "client", "participant"],
+    "Branch": ["branch"],
+    "Agency": ["agency"],
+    "Actual Client": ["actual client", "actual participant"],
+    "Issue Date": ["issue date"],
+    "Expiry Date": ["expiry date"],
+    "Old Document #": ["old document #", "old document#", "old document no"],
+    "Insurance/Takaful Type": ["insurance/takaful type", "insurance / takaful type", "insurance type", "takaful type"],
+    "Business Class": ["business class"],
+    "Sum Insured /Covered": ["suminsured /covered", "sum insured /covered", "suminsured / covered",
+                             "suminsured/covered", "sum insured", "suminsured"],
+    "Admin": ["admin", "admin surcharge"],
+    "Wakala Fee": ["wakala fee"],
+    "C.E.D": ["c.e.d", "ced"],
+    "F.I.F/FTF": ["f.i.f/ftf", "f.i.f / ftf", "fif/ftf", "f.i.f"],
+    "S.D": ["s.d", "sd", "stamp duty"],
+    "NP/NC": ["np/nc"],
+    "Co-ins/Tak. Share": ["co-ins/tak. share", "co-ins/tak share", "co-ins/tak.share", "coins/tak. share"],
+    "Installment Mode": ["installment mode", "instalment mode"],
+}
+REGISTER_DISPLAY_DATE_COLUMNS = ("Issue Date", "Expiry Date")
+REGISTER_DISPLAY_NUMERIC_COLUMNS = ("Sum Insured /Covered", "Admin", "Wakala Fee", "C.E.D", "F.I.F/FTF", "S.D", "NP/NC",
+                                    "Co-ins/Tak. Share")
+SOURCE_FILE_COLUMN = "Source File"
+
+
+def _map_display_columns(columns):
+    """{display_header: original_column_name} for every REGISTER_DISPLAY_
+    ALIASES entry found among `columns` (first match wins - repeated/blank
+    source headers were already made unique by _dedupe_columns)."""
+    norm_to_col = {}
+    for col in columns:
+        norm_to_col.setdefault(_normalize_header(col), col)
+    found = {}
+    for display, aliases in REGISTER_DISPLAY_ALIASES.items():
+        for a in aliases:
+            if a in norm_to_col:
+                found[display] = norm_to_col[a]
+                break
+    return found
+
+
 def _normalize_header(value):
     text = str(value).replace("\n", " ")
     text = re.sub(r"[()]", " ", text)
@@ -335,6 +394,15 @@ def load_premium_registers(filepaths, report=None, business_type="conventional")
             if "Doc Ref" in inv:
                 keep_cols[inv["Doc Ref"]] = "Doc Ref"
             sub = data[list(keep_cols.keys())].rename(columns=keep_cols)
+            # Extra display columns for the generated workbook's embedded
+            # register sheets (see REGISTER_DISPLAY_ALIASES) + which uploaded
+            # file each row came from (several sheets of one file - e.g. a
+            # legacy .xls split across Sheet1/Sheet2 - share one Source File).
+            display_map = _map_display_columns(data.columns)
+            for display, orig in display_map.items():
+                if display not in sub.columns and orig not in keep_cols:
+                    sub[display] = data[orig].values
+            sub[SOURCE_FILE_COLUMN] = fname
             total_rows_read += len(sub)
             frames.append(sub)
             sheets_used.append((fname, sheet_name))
@@ -350,6 +418,12 @@ def load_premium_registers(filepaths, report=None, business_type="conventional")
     df["Comm Date"] = pd.to_datetime(df["Comm Date"], errors="coerce")
     df["Gross Premium"] = pd.to_numeric(df["Gross Premium"], errors="coerce")
     df["Department"] = df["Department"].astype(str).str.strip()
+    for c in REGISTER_DISPLAY_DATE_COLUMNS:
+        if c in df.columns:
+            df[c] = pd.to_datetime(df[c], errors="coerce")
+    for c in REGISTER_DISPLAY_NUMERIC_COLUMNS:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
 
     base_valid_mask = df["Comm Date"].notna() & df["Gross Premium"].notna() & (df["Department"] != "") & (df["Department"].str.lower() != "nan")
 
@@ -666,8 +740,136 @@ def grand_total(table, departments):
 
 
 # ---------------------------------------------------------------------------
+# Per-register breakdown (feeds the generated workbook's per-year blocks,
+# the embedded "Premium Register <year>" sheets, and the ledger-vs-register
+# reconciliation on the Premium Earned Breakup sheet)
+# ---------------------------------------------------------------------------
+
+def _register_year_per_row(df):
+    """Series (aligned to df) holding the REGISTER YEAR each row belongs to.
+
+    A premium register is booked by ISSUE date - the "2026" register is
+    everything issued Jan-Oct 2026, even though many of its policies carry
+    a Comm Date back in 2025 - so the year is taken from Issue Date, not
+    Comm Date (which is what the Previous / month / Future bucketing uses).
+    It is decided per uploaded FILE (the most common Issue Date year among
+    that file's rows) rather than per row, so a stray row with an odd Issue
+    Date can't spawn a bogus extra register. Files sharing a year (e.g.
+    Jan-Jun and Jul-Oct uploaded separately) merge into the one register for
+    that year. Falls back to Comm Date where a file has no usable Issue Date.
+    """
+    comm_year = df["Comm Date"].dt.year
+    if "Issue Date" in df.columns:
+        row_year = df["Issue Date"].dt.year.where(df["Issue Date"].notna(), comm_year)
+    else:
+        row_year = comm_year
+    if SOURCE_FILE_COLUMN not in df.columns:
+        files = pd.Series("", index=df.index)
+    else:
+        files = df[SOURCE_FILE_COLUMN].fillna("")
+    modal = {}
+    for fname, years in row_year.groupby(files):
+        years = years.dropna()
+        modal[fname] = int(years.mode().iloc[0]) if len(years) else None
+    return files.map(modal)
+
+
+def split_register_groups(bucketed_df, departments):
+    """Split the bucketed rows into one group per register year, LATEST
+    YEAR FIRST (the order the real working file uses). Each group is a dict:
+      year, label ("Jan to Oct 2026"), period_end_text ("October 31, 2026"),
+      rows (the group's slice of bucketed_df, original row order),
+      gross_table ({department: {column: amount}} - same shape/method as the
+      combined gross table, so the groups always add up to it),
+      gross_total, admin_total, files (source file names).
+    """
+    years = _register_year_per_row(bucketed_df)
+    groups = []
+    for year in sorted({int(y) for y in years.dropna().unique()}, reverse=True):
+        sub = bucketed_df[years == year]
+        dates = sub["Issue Date"] if "Issue Date" in sub.columns else sub["Comm Date"]
+        in_year = dates[dates.dt.year == year]
+        if in_year.empty:
+            in_year = sub["Comm Date"][sub["Comm Date"].dt.year == year]
+        if in_year.empty:
+            first_dt = last_dt = None
+        else:
+            first_dt, last_dt = in_year.min(), in_year.max()
+        if last_dt is None:
+            label, end_text = str(year), f"December 31, {year}"
+        else:
+            last_day = calendar.monthrange(last_dt.year, last_dt.month)[1]
+            end_text = f"{calendar.month_name[last_dt.month]} {last_day}, {last_dt.year}"
+            if first_dt.month == last_dt.month:
+                label = f"{calendar.month_abbr[last_dt.month]} {year}"
+            else:
+                label = f"{calendar.month_abbr[first_dt.month]} to {calendar.month_abbr[last_dt.month]} {year}"
+        admin_total = float(sub["Admin"].fillna(0).sum()) if "Admin" in sub.columns else 0.0
+        groups.append({
+            "year": year,
+            "label": label,
+            "period_end_text": end_text,
+            "rows": sub,
+            "gross_table": build_gross_premium_table(sub, departments),
+            "gross_total": float(sub["Gross Premium"].sum()),
+            "admin_total": admin_total,
+            "files": sorted(set(sub[SOURCE_FILE_COLUMN].dropna())) if SOURCE_FILE_COLUMN in sub.columns else [],
+        })
+    return groups
+
+
+# ---------------------------------------------------------------------------
 # Orchestration
 # ---------------------------------------------------------------------------
+
+def calculate_from_df(df, period_year, period_month, report=None, meta=None):
+    """Steps 2-4 of the pipeline on an ALREADY-LOADED register dataframe
+    (see load_premium_registers): validate coverage -> bucket -> build both
+    tables (+ the per-register-year breakdown the generated workbook uses).
+    The GUI loads the registers once on tab 1 and calls this on tab 2, and
+    run_upr_calculation() below calls it after loading - one implementation
+    so the two can never drift apart.
+
+    meta: the meta dict load_premium_registers returned (optional) - only
+        used to fill excluded_rows / sheets_used in the result.
+    Returns the same result dict as run_upr_calculation().
+    """
+    period_start, period_end = compute_period_bounds(period_year, period_month)
+    if report:
+        report(f"Selected period: {period_start:%d-%b-%Y} to {period_end:%d-%b-%Y}.")
+
+    validate_coverage(df, period_start, period_end)
+
+    bucketed = assign_buckets(df, period_start, period_end)
+    departments, dept_warnings = resolve_department_list(bucketed)
+
+    gross_table = build_gross_premium_table(bucketed, departments)
+    unearned_table, methods = build_unearned_table(gross_table, departments, period_start)
+    closing_upr = grand_total(unearned_table, departments)
+    register_groups = split_register_groups(bucketed, departments)
+
+    if report:
+        report(f"Closing Unearned Premium Revenue: {closing_upr:,.2f}")
+
+    meta = meta or {}
+    return {
+        "period_start": period_start,
+        "period_end": period_end,
+        "departments": departments,
+        "methods": methods,
+        "gross_table": gross_table,
+        "unearned_table": unearned_table,
+        "closing_upr": closing_upr,
+        "register_groups": register_groups,
+        # The register whose year matches the period's own year is the YTD
+        # one the ledger (Jan -> period end) is reconciled against; None if
+        # none of the uploaded registers is for that year.
+        "current_register_year": period_end.year if any(g["year"] == period_end.year for g in register_groups) else None,
+        "warnings": dept_warnings,
+        "excluded_rows": meta.get("excluded_rows", 0),
+        "sheets_used": meta.get("sheets_used", []),
+    }
+
 
 def run_upr_calculation(filepaths, period_year, period_month, report=None, business_type="conventional"):
     """
@@ -684,6 +886,10 @@ def run_upr_calculation(filepaths, period_year, period_month, report=None, busin
         "gross_table": {department: {column: amount}},
         "unearned_table": {department: {column: amount}},
         "closing_upr": float,   # grand total of unearned_table
+        "register_groups": [ {year, label, period_end_text, rows,
+            gross_table, gross_total, admin_total, files}, ... ],
+            # one per register year, latest first - see split_register_groups
+        "current_register_year": int | None,
         "warnings": [str, ...],
         "excluded_rows": int,
         "sheets_used": [(filename, sheet_name), ...],
@@ -696,54 +902,23 @@ def run_upr_calculation(filepaths, period_year, period_month, report=None, busin
     if report:
         report(f"Loaded {len(df):,} usable row(s) from {len(meta['sheets_used'])} sheet(s) "
                f"({meta['excluded_rows']:,} row(s) excluded - missing Department/Comm Date/Gross Premium).")
-
-    period_start, period_end = compute_period_bounds(period_year, period_month)
-    if report:
-        report(f"Selected period: {period_start:%d-%b-%Y} to {period_end:%d-%b-%Y}.")
-
-    validate_coverage(df, period_start, period_end)
-
-    bucketed = assign_buckets(df, period_start, period_end)
-    departments, dept_warnings = resolve_department_list(bucketed)
-
-    gross_table = build_gross_premium_table(bucketed, departments)
-    unearned_table, methods = build_unearned_table(gross_table, departments, period_start)
-    closing_upr = grand_total(unearned_table, departments)
-
-    if report:
-        report(f"Closing Unearned Premium Revenue: {closing_upr:,.2f}")
-
-    return {
-        "period_start": period_start,
-        "period_end": period_end,
-        "departments": departments,
-        "methods": methods,
-        "gross_table": gross_table,
-        "unearned_table": unearned_table,
-        "closing_upr": closing_upr,
-        "warnings": dept_warnings,
-        "excluded_rows": meta["excluded_rows"],
-        "sheets_used": meta["sheets_used"],
-    }
+    return calculate_from_df(df, period_year, period_month, report=report, meta=meta)
 
 
 if __name__ == "__main__":
+    # Usage: python upr_processor.py <year> <month> <register file> [<register file> ...]
+    #   e.g. python upr_processor.py 2026 10 "Register 2025.xls" "Register Oct 2026.xls"
     import sys
-    files = sys.argv[1:] or ["/mnt/user-data/uploads/Gross_Premium_and_Unearned_Premium_Working_-_Conventional_June_2026.xlsx"]
+    if len(sys.argv) < 4:
+        sys.exit("Usage: python upr_processor.py <period_year> <period_month 1-12> <register file> [<register file> ...]")
+    p_year, p_month, files = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3:]
 
-    df, meta = load_premium_registers(files, report=print)
-    print("Sheets used:", meta["sheets_used"])
-    print("Sheets skipped:", meta["sheets_skipped"])
-
-    options = get_available_period_options(df)
-    print(f"\n{len(options)} period option(s), most recent first (showing 5):")
-    for o in options[:5]:
-        print(" ", o["label"])
-
-    result = run_upr_calculation(files, 2026, 6, report=print)
+    result = run_upr_calculation(files, p_year, p_month, report=print)
     print("\nDepartments:", result["departments"])
     print("Methods:", result["methods"])
     print("\nClosing UPR:", f"{result['closing_upr']:,.2f}")
     for dept in result["departments"]:
         print(f"  {dept:15s} gross_total={row_total(result['gross_table'][dept]):>15,.0f}  "
               f"unearned_total={row_total(result['unearned_table'][dept]):>15,.0f}")
+    for g in result["register_groups"]:
+        print(f"  Register {g['year']}: {len(g['rows']):,} rows, gross {g['gross_total']:,.0f} ({g['label']})")

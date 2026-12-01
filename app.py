@@ -377,6 +377,7 @@ class BalanceApp(tk.Tk):
         # UPR Automation module state
         self.upr_register_paths = []           # list of uploaded premium register filepaths
         self.upr_loaded_df = None               # concatenated, cleaned register rows (Department/Comm Date/Gross Premium)
+        self.upr_loaded_meta = None             # meta dict from load_premium_registers (excluded rows, sheets used) - passed through to the result/workbook notes
         self.upr_period_options = []             # [{"year","month","label"}, ...] populated after loading
         self.upr_last_result = None              # last run_upr_calculation() result dict
         self.upr_output_dir = os.path.join(os.getcwd(), "UPR Automation")
@@ -2026,6 +2027,7 @@ class BalanceApp(tk.Tk):
         def on_done(result):
             df, meta = result
             self.upr_loaded_df = df
+            self.upr_loaded_meta = meta
             self.upr_load_progress.finish(f"Loaded {len(df):,} row(s).")
             self._log_upr(f"Loaded {len(df):,} usable row(s) from {len(meta['sheets_used'])} sheet(s): "
                           + ", ".join(f"{fn} [{sn}]" for fn, sn in meta["sheets_used"]))
@@ -2258,21 +2260,12 @@ class BalanceApp(tk.Tk):
         self.upr_calc_summary_var.set("")
         self.upr_calc_progress.start(total=None, text="Calculating...")
 
+        meta = self.upr_loaded_meta
+
         def worker(report):
-            period_start, period_end = uprp.compute_period_bounds(period_year, period_month)
-            report(f"Selected period: {period_start:%d-%b-%Y} to {period_end:%d-%b-%Y}.")
-            uprp.validate_coverage(df, period_start, period_end)
-            bucketed = uprp.assign_buckets(df, period_start, period_end)
-            departments, warnings = uprp.resolve_department_list(bucketed)
-            gross_table = uprp.build_gross_premium_table(bucketed, departments)
-            unearned_table, methods = uprp.build_unearned_table(gross_table, departments, period_start)
-            closing_upr = uprp.grand_total(unearned_table, departments)
-            return {
-                "period_start": period_start, "period_end": period_end, "departments": departments,
-                "methods": methods, "gross_table": gross_table, "unearned_table": unearned_table,
-                "closing_upr": closing_upr, "warnings": warnings,
-                "excluded_rows": 0, "sheets_used": [],
-            }
+            # Same pipeline as upr_processor.run_upr_calculation (everything after loading) -
+            # including the per-register-year breakdown the generated workbook is built from.
+            return uprp.calculate_from_df(df, period_year, period_month, report=report, meta=meta)
 
         def on_done(result):
             self.upr_last_result = result
@@ -2363,8 +2356,15 @@ class BalanceApp(tk.Tk):
         self.status_var.set("Generating UPR workbook...")
         self.upr_gen_progress.start(total=None, text="Generating...")
 
+        # GL codes shown on the Premium Earned Breakup come from the Ledger Balance
+        # PDF when one was loaded on tab 2 (otherwise the generator falls back to its defaults).
+        ledger = self.upr_ledger_parse_result
+        if ledger and ledger.get("matched_lines"):
+            section1 = dict(section1)
+            section1["gl_codes"] = {ml["field"]: ml["gl_code"] for ml in ledger["matched_lines"]}
+
         def worker(report):
-            return uprg.build_upr_workbook(result, section1, output_file, business_type=business_type)
+            return uprg.build_upr_workbook(result, section1, output_file, business_type=business_type, report=report)
 
         def on_done(fp):
             self.upr_last_output_file = fp
@@ -2380,6 +2380,7 @@ class BalanceApp(tk.Tk):
 
         perf_utils.run_in_background(
             self, worker,
+            on_progress=lambda msg: self._log_upr_gen(msg),
             on_progress_value=self.upr_gen_progress.update,
             on_done=on_done, on_error=on_error,
         )
