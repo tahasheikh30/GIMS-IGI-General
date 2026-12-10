@@ -744,23 +744,71 @@ def _score_row(query_digits, query_runs, query_alpha, idx, doc_digits, base_digi
 MIN_ALPHA_RATIO = 0.5
 
 
-def match_one_claim(pmd_value, register_df, ins_col, doc_col, base_doc_col, leader_col, share_col, index,
-                     doc_digits=None, base_digits=None, doc_alpha=None, base_alpha=None, siblings_index=None):
-    """
-    Match a single claim's Policy/PMD # against the Premium Register.
-    Returns a dict:
-      {"status": "Matched" | "No Coinsurer" | "Not Matched",
-       "policy_doc_no": <value or None>, "match_score": float,
-       "coinsurers": [{"company": ..., "share_pct": ...}, ...]}
-    "coinsurers" is only non-empty when status == "Matched".
+MIN_INSURED_SIMILARITY = 0.6      # name similarity needed to accept a FUZZY match
+REASON_FUZZY_REJECTED = ("Fuzzy match rejected - year or insured name does not agree with the "
+                         "candidate policy (needs manual check, likely an older-year policy)")
 
-    doc_digits/base_digits/doc_alpha/base_alpha: optional precomputed
-    register-side caches (see match_claims) - built on the fly from
-    register_df if not supplied, for standalone/one-off use.
-    siblings_index: optional precomputed {doc_col value: [row_index, ...]}
-    (see _build_siblings_index / match_claims) - built on the fly via a
-    full-register scan if not supplied, for standalone/one-off use.
-    """
+_PERIOD_RE = re.compile(r"(?<!\d)(20\d{2})\s*/\s*(\d{1,2})(?!\d)")
+_SUFFIX_RE = re.compile(r"-\d+$")
+_NAME_STOPWORDS = {"LTD", "LIMITED", "PVT", "PRIVATE", "CO", "COMPANY", "THE", "AND", "INC", "CORP",
+                   "CORPORATION", "LLC", "UNIT", "BRANCH", "BR"}
+
+
+def _ref_period(value):
+    """(year, month) segment of a policy reference ('2025/11/KU2EMBOP00049' -> (2025, 11)), else None."""
+    m = _PERIOD_RE.search(str(value))
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _norm_ref(value):
+    """Reference normalised for an EXACT comparison: upper-case, no spaces, vehicle suffix (-1, -15) removed."""
+    return _SUFFIX_RE.sub("", re.sub(r"\s+", "", str(value)).upper())
+
+
+def _is_exact_ref(claim_ref, *candidate_refs):
+    n = _norm_ref(claim_ref)
+    return any(c is not None and not pd.isna(c) and _norm_ref(c) == n for c in candidate_refs)
+
+
+def _name_tokens(value):
+    # A blank cell reaches here as NaN/None - str() would turn that into the bogus
+    # word "NAN"/"NONE" and defeat the "never block on missing data" rule below.
+    if value is None or pd.isna(value):
+        return set()
+    return {t for t in re.sub(r"[^A-Z0-9 ]", " ", str(value).upper()).split() if t not in _NAME_STOPWORDS}
+
+
+def _insured_similar(claim_name, register_name):
+    """True only if the two insured names plausibly refer to the same entity: one name's words are
+    all contained in the other ('SADAQAT' vs 'SADAQAT KNITTING & DENIM ...'), or they start with the
+    same brand word AND share most words. Generic overlap ('... TEXTILE MILLS') is NOT enough.
+    If either name is blank the check cannot be made, so it passes (never block on missing data)."""
+    a, b = _name_tokens(claim_name), _name_tokens(register_name)
+    if not a or not b:
+        return True
+    if a <= b or b <= a:
+        return True
+    first_a = next(iter(re.sub(r"[^A-Z0-9 ]", " ", str(claim_name).upper()).split()), "")
+    first_b = next(iter(re.sub(r"[^A-Z0-9 ]", " ", str(register_name).upper()).split()), "")
+    jac = len(a & b) / len(a | b)
+    return first_a == first_b and jac >= MIN_INSURED_SIMILARITY
+
+
+def _fuzzy_candidate_ok(pmd_value, claim_insured, register_df, idx, doc_col, base_doc_col, insured_col):
+    """Guard for a NON-exact candidate: same year/month AND same insured."""
+    refs = [register_df.at[idx, doc_col]] + ([register_df.at[idx, base_doc_col]] if base_doc_col else [])
+    cp = _ref_period(pmd_value)
+    if cp is not None and cp not in {_ref_period(r) for r in refs}:
+        return False
+    if claim_insured is not None and insured_col is not None:
+        if not _insured_similar(claim_insured, register_df.at[idx, insured_col]):
+            return False
+    return True
+
+
+def match_one_claim(pmd_value, register_df, ins_col, doc_col, base_doc_col, leader_col, share_col, index,
+                    doc_digits=None, base_digits=None, doc_alpha=None, base_alpha=None, siblings_index=None,
+                    claim_insured=None, insured_col=None):
     if doc_digits is None:
         doc_digits = register_df[doc_col].astype(str).map(_digits_only)
     if base_digits is None and base_doc_col:
@@ -787,10 +835,17 @@ def match_one_claim(pmd_value, register_df, ins_col, doc_col, base_doc_col, lead
     query_alpha = _alpha_only(pmd_value)
 
     best_idx, best_run_len, best_alpha_ratio, best_digit_ratio = None, 0, 0.0, 0.0
+    rejected_fuzzy = False
     for idx in candidates:
         run_len, alpha_ratio, digit_ratio = _score_row(
             query_digits, query_runs, query_alpha, idx, doc_digits, base_digits, doc_alpha, base_alpha)
         if (run_len, alpha_ratio, digit_ratio) > (best_run_len, best_alpha_ratio, best_digit_ratio):
+            # FIX: a candidate whose reference is not an exact match must also agree on year + insured.
+            refs = [register_df.at[idx, doc_col]] + ([register_df.at[idx, base_doc_col]] if base_doc_col else [])
+            if not _is_exact_ref(pmd_value, *refs) and not _fuzzy_candidate_ok(
+                    pmd_value, claim_insured, register_df, idx, doc_col, base_doc_col, insured_col):
+                rejected_fuzzy = True
+                continue
             best_idx, best_run_len, best_alpha_ratio, best_digit_ratio = idx, run_len, alpha_ratio, digit_ratio
 
     accepted = (
@@ -799,8 +854,10 @@ def match_one_claim(pmd_value, register_df, ins_col, doc_col, base_doc_col, lead
         and best_alpha_ratio >= MIN_ALPHA_RATIO
     )
     if not accepted:
-        return {"status": "Not Matched", "policy_doc_no": None, "match_score": round(best_digit_ratio, 3), "coinsurers": []}
+        return {"status": "Not Matched", "policy_doc_no": None, "match_score": round(best_digit_ratio, 3),
+                "coinsurers": [], "fuzzy_rejected": rejected_fuzzy and best_idx is None}
 
+    # ---- everything below is UNCHANGED from the original ----
     policy_doc_no = register_df.at[best_idx, doc_col]
     if siblings_index is not None:
         sibling_idx = siblings_index.get(policy_doc_no, [])
@@ -809,43 +866,8 @@ def match_one_claim(pmd_value, register_df, ins_col, doc_col, base_doc_col, lead
         siblings = register_df[register_df[doc_col] == policy_doc_no]
     is_coinsurer = siblings[leader_col].astype(str).str.strip().str.lower().isin(LEADER_NO_VALUES)
     coinsurer_rows = siblings[is_coinsurer]
-
     if len(coinsurer_rows) == 0:
         return {"status": "No Coinsurer", "policy_doc_no": policy_doc_no, "match_score": round(best_digit_ratio, 3), "coinsurers": []}
-
-    # DEDUPE BY COMPANY: a real Premium Register can carry more than one
-    # row for the SAME coinsurer under the SAME Base Doc No. Two distinct
-    # ways this shows up, both of which must collapse to a SINGLE fan-out
-    # entry per claim:
-    #   1. Same exact spelling repeated - e.g. a separate row per
-    #      endorsement/transaction on that policy, all sharing the same
-    #      "Ins" text and (normally) the same "Share".
-    #   2. Two different SPELLINGS of the same real company on the same
-    #      policy - a confirmed real case: one policy carried both
-    #      "ATLAS INSURANCE COMPANY" and "ATLAS INSURANCE LTD" as separate
-    #      register rows, each at an identical 25% share. A plain
-    #      exact-text dedupe (the previous behavior here) does not catch
-    #      this, since the two strings genuinely differ character-for-
-    #      character - so every claim on that policy was silently fanned
-    #      out to "Atlas" TWICE, each carrying the identical share and
-    #      the identical PKR amount. That doubles what's actually owed,
-    #      and once the same claim's two entries later land in the same
-    #      output file (either because they already shared the exact
-    #      bucket label, or after the "Merge files for the same company"
-    #      checkbox combines their buckets), it reads as the exact same
-    #      claim row repeated twice.
-    # Both cases are deduped here the same way, using
-    # company_alias_resolver.get_merge_key() - the identical name-
-    # normalization the "Merge files for the same company" checkbox
-    # already uses to decide two raw names are the same real company
-    # (same leading-token / known-abbreviation rules) - rather than a
-    # bare uppercase-and-strip comparison, so a register-side spelling
-    # duplicate is caught here at match time regardless of whether the
-    # merge checkbox is ever used downstream. Keeping only the FIRST row
-    # seen per company - Share % is a property of the coinsurer's stake
-    # in the policy, not of any one transaction row or spelling, so it
-    # should never be multiplied just because the register logs that
-    # company under more than one row or more than one name.
     seen_companies = set()
     coinsurers = []
     for _, r in coinsurer_rows.iterrows():
@@ -859,7 +881,8 @@ def match_one_claim(pmd_value, register_df, ins_col, doc_col, base_doc_col, lead
 
 
 def match_claims(claims_df, pmd_col, register_df, ins_col, doc_col, base_doc_col, leader_col, share_col,
-                  claim_paid_col=None, claim_os_col=None, report=None):
+                  claim_paid_col=None, claim_os_col=None, report=None,
+                  claim_insured_col=None, register_insured_col=None):
     """
     Match every claim in claims_df against register_df. Returns
     (matched_df, unmatched_df):
@@ -910,6 +933,20 @@ def match_claims(claims_df, pmd_col, register_df, ins_col, doc_col, base_doc_col
     # real file once matching itself got fast (see MAX_BLOCK_SIZE above).
     siblings_index = _build_siblings_index(register_df, doc_col)
 
+    # Insured-name columns for the false-match guard (see match_one_claim /
+    # _fuzzy_candidate_ok). Auto-detected from the same alias tables the
+    # loaders use, so callers (app.py) need no change; if either side has no
+    # insured column the guard simply falls back to the year/month check.
+    if claim_insured_col is None:
+        claim_insured_col = get_claim_colmap(claims_df).get("Insured Name")
+    if register_insured_col is None:
+        _inv = {}
+        for _o, _c in _map_columns_to_canonical(register_df.columns, _build_alias_lookup(REGISTER_ALIASES)).items():
+            _inv.setdefault(_c, _o)
+        register_insured_col = _inv.get("Insured")
+    insured_values = (claims_df[claim_insured_col] if claim_insured_col in claims_df.columns else None) \
+        if claim_insured_col else None
+
     try:
         from perf_utils import RowProgress
         progress = RowProgress(report, total=len(claims_df), label="claims matched") if report else None
@@ -930,7 +967,9 @@ def match_claims(claims_df, pmd_col, register_df, ins_col, doc_col, base_doc_col
     for i, (idx, pmd_value, base) in enumerate(zip(claims_df.index, pmd_values, claim_records), start=1):
         result = match_one_claim(pmd_value, register_df, ins_col, doc_col, base_doc_col, leader_col, share_col, index,
                                   doc_digits=doc_digits, base_digits=base_digits, doc_alpha=doc_alpha, base_alpha=base_alpha,
-                                  siblings_index=siblings_index)
+                                  siblings_index=siblings_index,
+                                  claim_insured=(insured_values.at[idx] if insured_values is not None else None),
+                                  insured_col=register_insured_col)
 
         if result["status"] == "Matched":
             claim_paid = claim_paid_series.at[idx] if claim_paid_series is not None else None
@@ -953,7 +992,8 @@ def match_claims(claims_df, pmd_col, register_df, ins_col, doc_col, base_doc_col
                 matched_rows.append(out)
         else:
             out = dict(base)
-            out["Reason"] = REASON_NOT_MATCHED if result["status"] == "Not Matched" else REASON_NO_COINSURER
+            out["Reason"] = (REASON_FUZZY_REJECTED if result.get("fuzzy_rejected")
+                             else REASON_NOT_MATCHED if result["status"] == "Not Matched" else REASON_NO_COINSURER)
             out["Matched Policy Doc No."] = result["policy_doc_no"]
             out["Match Score"] = result["match_score"]
             unmatched_rows.append(out)
