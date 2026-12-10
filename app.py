@@ -46,6 +46,7 @@ import premium_register_company_generator as prcg2
 import premium_register_company_email as prce2
 import premium_register_company_run_log as prclog2
 import perf_utils
+import date_filter_utils as dfu
 import upr_processor as uprp
 import upr_generator as uprg
 import upr_ledger_processor as uprlp
@@ -659,22 +660,13 @@ class BalanceApp(tk.Tk):
 
     @staticmethod
     def _format_period_text(from_var, to_var):
-        """Turn a pair of YYYY-MM-DD date-filter StringVars into readable
+        """Turn a pair of DD-MM-YYYY date-filter StringVars into readable
         text for an email body, e.g. "the period from 01 January 2026 to
         31 July 2026". Falls back gracefully if either side is blank or
         unparseable (the raw text is used as-is rather than silently
         dropping it), and to a generic phrase if both are blank."""
-        def _fmt(raw):
-            raw = (raw or "").strip()
-            if not raw:
-                return None
-            try:
-                return datetime.strptime(raw, "%Y-%m-%d").strftime("%d %B %Y")
-            except ValueError:
-                return raw
-
-        start_text = _fmt(from_var.get())
-        end_text = _fmt(to_var.get())
+        start_text = dfu.long_date_text(from_var.get())
+        end_text = dfu.long_date_text(to_var.get())
         if start_text and end_text:
             return f"the period from {start_text} to {end_text}"
         if start_text:
@@ -6579,11 +6571,11 @@ class BalanceApp(tk.Tk):
         ttk.Combobox(date_filter_row, textvariable=self.claims_date_field_var,
                      values=["Intimation Date", "Loss Date"], state="readonly", width=14).pack(side="left", padx=(0, 20))
 
-        ttk.Label(date_filter_row, text="From (YYYY-MM-DD)", style="Panel.TLabel").pack(side="left", padx=(0, 6))
+        ttk.Label(date_filter_row, text="From (DD-MM-YYYY)", style="Panel.TLabel").pack(side="left", padx=(0, 6))
         self.claims_date_from_var = tk.StringVar()
         ttk.Entry(date_filter_row, textvariable=self.claims_date_from_var, width=14).pack(side="left", padx=(0, 20))
 
-        ttk.Label(date_filter_row, text="To (YYYY-MM-DD)", style="Panel.TLabel").pack(side="left", padx=(0, 6))
+        ttk.Label(date_filter_row, text="To (DD-MM-YYYY)", style="Panel.TLabel").pack(side="left", padx=(0, 6))
         self.claims_date_to_var = tk.StringVar()
         ttk.Entry(date_filter_row, textvariable=self.claims_date_to_var, width=14).pack(side="left")
 
@@ -6897,14 +6889,8 @@ class BalanceApp(tk.Tk):
         """Parse one of the Date Filter entry fields. Returns a date object,
         or None if the field was left blank. Raises ValueError with a
         message ready to show the user if the text isn't a valid
-        YYYY-MM-DD date."""
-        text = var.get().strip()
-        if not text:
-            return None
-        try:
-            return datetime.strptime(text, "%Y-%m-%d").date()
-        except ValueError:
-            raise ValueError(f"{label} must be in YYYY-MM-DD format (or left blank), got '{text}'.")
+        DD-MM-YYYY date."""
+        return dfu.parse_filter_date(var.get(), label)
 
     def _load_claims_filter_options(self):
         """
@@ -7047,7 +7033,7 @@ class BalanceApp(tk.Tk):
                     before_count = len(claims_df)
                     claims_df, num_no_date = crp.filter_claims_by_date(
                         claims_df, date_col, start_date=date_filter_from, end_date=date_filter_to)
-                    range_text = f"{date_filter_from or '(any)'} to {date_filter_to or '(any)'}"
+                    range_text = dfu.format_range(date_filter_from, date_filter_to)
                     report(f"\nDate Filter applied on '{date_filter_field}' ({date_col}), range {range_text}: "
                            f"{before_count:,} -> {len(claims_df):,} claim(s) kept"
                            + (f", {num_no_date:,} row(s) excluded for a missing/unparseable date." if num_no_date else "."))
@@ -8392,11 +8378,11 @@ class BalanceApp(tk.Tk):
         ttk.Combobox(date_filter_row, textvariable=self.premregsplit_date_field_var,
                      values=["Issue Date", "Comm Date"], state="readonly", width=14).pack(side="left", padx=(0, 20))
 
-        ttk.Label(date_filter_row, text="From (YYYY-MM-DD)", style="Panel.TLabel").pack(side="left", padx=(0, 6))
+        ttk.Label(date_filter_row, text="From (DD-MM-YYYY)", style="Panel.TLabel").pack(side="left", padx=(0, 6))
         self.premregsplit_date_from_var = tk.StringVar()
         ttk.Entry(date_filter_row, textvariable=self.premregsplit_date_from_var, width=14).pack(side="left", padx=(0, 20))
 
-        ttk.Label(date_filter_row, text="To (YYYY-MM-DD)", style="Panel.TLabel").pack(side="left", padx=(0, 6))
+        ttk.Label(date_filter_row, text="To (DD-MM-YYYY)", style="Panel.TLabel").pack(side="left", padx=(0, 6))
         self.premregsplit_date_to_var = tk.StringVar()
         ttk.Entry(date_filter_row, textvariable=self.premregsplit_date_to_var, width=14).pack(side="left")
 
@@ -8660,13 +8646,7 @@ class BalanceApp(tk.Tk):
         self.premregsplit_setup_log.see("end")
 
     def _parse_premregsplit_filter_date(self, var, label):
-        text = var.get().strip()
-        if not text:
-            return None
-        try:
-            return datetime.strptime(text, "%Y-%m-%d").date()
-        except ValueError:
-            raise ValueError(f"{label} must be in YYYY-MM-DD format (or left blank), got '{text}'.")
+        return dfu.parse_filter_date(var.get(), label)
 
     def _load_premregsplit_filter_options(self):
         path = self.premregsplit_file_var.get().strip()
@@ -8768,7 +8748,7 @@ class BalanceApp(tk.Tk):
                 before_count = len(coins)
                 coins, num_no_date = prcp.filter_by_date(
                     coins, colmap, date_filter_field, start_date=date_filter_from, end_date=date_filter_to)
-                range_text = f"{date_filter_from or '(any)'} to {date_filter_to or '(any)'}"
+                range_text = dfu.format_range(date_filter_from, date_filter_to)
                 report(f"Date Filter applied on '{date_filter_field}', range {range_text}: "
                        f"{before_count:,} -> {len(coins):,} row(s) kept"
                        + (f", {num_no_date:,} row(s) excluded for a missing/unparseable date." if num_no_date else "."))
